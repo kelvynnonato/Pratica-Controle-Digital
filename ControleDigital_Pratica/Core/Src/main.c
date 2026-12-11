@@ -41,8 +41,9 @@
 
 /* Private variables ---------------------------------------------------------*/
 ADC_HandleTypeDef hadc1;
+DMA_HandleTypeDef hdma_adc1;
 
-TIM_HandleTypeDef htim2;
+TIM_HandleTypeDef htim3;
 
 /* USER CODE BEGIN PV */
 
@@ -51,8 +52,9 @@ TIM_HandleTypeDef htim2;
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_ADC1_Init(void);
-static void MX_TIM2_Init(void);
+static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -60,18 +62,52 @@ static void MX_TIM2_Init(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
-#define PWM_STEPS  4500u   /* ARR + 1 */
+//---------------- Parametros do sinal (Sinal 2 do slide) ----------------
+#define F_S          10000.0f       // frequencia de chaveamento = amostragem
+#define F_SINAL      50.0f          // triangular de 20 ms
+#define N_TOTAL      200            // F_S / F_SINAL amostras por periodo
+#define N_Q          50             // N_TOTAL / 4
 
+#define REF_MIN      6.0f
+#define REF_MID      12.0f
+#define REF_MAX      18.0f
+#define REF_FS       24.0f          // fundo de escala do PWM da referencia (CH2)
+
+//---------------- PWM ----------------
+// TIM3 = 90 MHz, PSC = 0, ARR = 8999 -> f_pwm = 10 kHz
+#define PWM_ARR      1599.0f
+#define DUTY_MIN     (0.05f * PWM_ARR)   // 5%
+#define DUTY_MAX     (0.95f * PWM_ARR)   // 95%
+
+//---------------- Condicionamento (circuito real): Vadc = 1,017 V + Vo/20 ----------------
+#define SINAL_MED    (-1.0f)
+#define KC           62.06f         // counts/V   = 0,05001 * 4095/3,3
+#define ADC_OFFSET   1261.7f        // counts em Vo = 0  (1,0168 V)
+
+//---------------- Opcoes ----------------
+#define VIN_NOM        24.0f        // fonte U4 do esquematico
+#define USE_FF         1            // 1 = feedforward (duty = ref/Vin) + PID
+#define DRIVER_INVERTE 0            // IR2110: HO segue HIN (nao inverte)
+#define U_MAX          (0.5f * PWM_ARR)  // anti-windup do integrador
+
+//---------------- Variaveis (volatile para ver no Live Expressions) ----------------
+uint16_t ADC_buffer[1] = {0};       // destino do DMA (1 amostra)
+
+volatile float ref = REF_MID;
+volatile float ref_ADC = 0.0f;
 volatile uint16_t adc_value = 0;
-static uint32_t sd_acc = 0;   /* resto fracionário, 0..65535 */
 
-static inline void pwm_set_duty16(uint16_t duty16)
-{
-    sd_acc += (uint32_t)duty16 * PWM_STEPS;
-    uint32_t ccr = sd_acc >> 16;
-    sd_acc &= 0xFFFF;
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, ccr);
-}
+volatile float ek = 0.0f, ek1 = 0.0f;
+volatile float uPk = 0.0f, uIk = 0.0f, uIk1 = 0.0f, uDk = 0.0f, uPIDk = 0.0f;
+
+// Ganhos iniciais conservadores. Aumentar aos poucos na bancada/simulacao
+volatile float Kp = 0.09f;
+volatile float Ki = 0.009f;
+volatile float Kd = 0.0f;
+
+volatile float duty = 0.0f;
+volatile uint16_t pwm_buck = 0;
+volatile uint16_t pwm_ref = 0;
 
 /* USER CODE END 0 */
 
@@ -104,14 +140,21 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_ADC1_Init();
-  MX_TIM2_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
 
-  HAL_ADC_Start_IT(&hadc1);
-  HAL_TIM_Base_Start(&htim2);
-  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
+  // Preload nos registradores de comparacao: o duty so muda na fronteira do periodo
+	__HAL_TIM_ENABLE_OCxPRELOAD(&htim3, TIM_CHANNEL_1);
+	__HAL_TIM_ENABLE_OCxPRELOAD(&htim3, TIM_CHANNEL_2);
 
+	// 1) Arma o ADC + DMA: fica esperando o trigger do TIM3 (TRGO)
+	HAL_ADC_Start_DMA(&hadc1, (uint32_t*)ADC_buffer, 1);
+
+	// 2) Liga os PWMs. Ao iniciar o contador, cada update gera um TRGO que dispara o ADC
+	HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);   // PA6 -> PWM do buck (HIN do IR2110)
+	HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_2);   // PA7 -> PWM da referencia (filtro RC + osciloscopio)
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -206,10 +249,10 @@ static void MX_ADC1_Init(void)
   hadc1.Init.ContinuousConvMode = DISABLE;
   hadc1.Init.DiscontinuousConvMode = DISABLE;
   hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_RISING;
-  hadc1.Init.ExternalTrigConv = ADC_EXTERNALTRIGCONV_T2_TRGO;
+  hadc1.Init.ExternalTrigConv = ADC_EXTERNALTRIGCONV_T3_TRGO;
   hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
   hadc1.Init.NbrOfConversion = 1;
-  hadc1.Init.DMAContinuousRequests = DISABLE;
+  hadc1.Init.DMAContinuousRequests = ENABLE;
   hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
   if (HAL_ADC_Init(&hadc1) != HAL_OK)
   {
@@ -218,9 +261,9 @@ static void MX_ADC1_Init(void)
 
   /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
   */
-  sConfig.Channel = ADC_CHANNEL_1;
+  sConfig.Channel = ADC_CHANNEL_9;
   sConfig.Rank = 1;
-  sConfig.SamplingTime = ADC_SAMPLETIME_15CYCLES;
+  sConfig.SamplingTime = ADC_SAMPLETIME_3CYCLES;
   if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
   {
     Error_Handler();
@@ -232,46 +275,46 @@ static void MX_ADC1_Init(void)
 }
 
 /**
-  * @brief TIM2 Initialization Function
+  * @brief TIM3 Initialization Function
   * @param None
   * @retval None
   */
-static void MX_TIM2_Init(void)
+static void MX_TIM3_Init(void)
 {
 
-  /* USER CODE BEGIN TIM2_Init 0 */
+  /* USER CODE BEGIN TIM3_Init 0 */
 
-  /* USER CODE END TIM2_Init 0 */
+  /* USER CODE END TIM3_Init 0 */
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
   TIM_OC_InitTypeDef sConfigOC = {0};
 
-  /* USER CODE BEGIN TIM2_Init 1 */
+  /* USER CODE BEGIN TIM3_Init 1 */
 
-  /* USER CODE END TIM2_Init 1 */
-  htim2.Instance = TIM2;
-  htim2.Init.Prescaler = 0;
-  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 4499;
-  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
-  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+  /* USER CODE END TIM3_Init 1 */
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = 0;
+  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim3.Init.Period = 8999;
+  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
+  if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
   {
     Error_Handler();
   }
   sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK)
   {
     Error_Handler();
   }
-  if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
+  if (HAL_TIM_PWM_Init(&htim3) != HAL_OK)
   {
     Error_Handler();
   }
   sMasterConfig.MasterOutputTrigger = TIM_TRGO_UPDATE;
   sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
   {
     Error_Handler();
   }
@@ -279,14 +322,34 @@ static void MX_TIM2_Init(void)
   sConfigOC.Pulse = 0;
   sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
   sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN TIM2_Init 2 */
+  if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM3_Init 2 */
 
-  /* USER CODE END TIM2_Init 2 */
-  HAL_TIM_MspPostInit(&htim2);
+  /* USER CODE END TIM3_Init 2 */
+  HAL_TIM_MspPostInit(&htim3);
+
+}
+
+/**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA2_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA2_Stream0_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA2_Stream0_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
 
 }
 
@@ -303,6 +366,7 @@ static void MX_GPIO_Init(void)
 
   /* GPIO Ports Clock Enable */
   __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -311,14 +375,66 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 
-void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
+// Chamada quando o DMA termina de copiar a conversao do ADC para ADC_buffer
+// (a cada 100 us, disparada pelo TRGO do TIM3)
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc)
 {
-    if (hadc->Instance == ADC1)
-    {
-        adc_value = HAL_ADC_GetValue(hadc);
-        uint16_t duty16 = (uint16_t)((adc_value << 4) | (adc_value >> 8));
-        pwm_set_duty16(duty16);
-    }
+    if (hadc->Instance != ADC1) return;
+
+    static uint16_t k = 0;      // indice da amostra, 0..199
+
+    //---------- 1) Amostra do ADC (ja entregue pelo DMA) ----------
+    adc_value = ADC_buffer[0];
+
+    //---------- 2) Triangular: 12 -> 18 -> 6 -> 12 ----------
+    if (k < N_Q)
+    	ref = REF_MID + (REF_MAX - REF_MID) * k / N_Q;                 // sobe 12->18
+    else if (k < 3 * N_Q)
+    	ref = REF_MAX - (REF_MAX - REF_MIN) * (k - N_Q) / (2 * N_Q);   // desce 18->6
+    else
+    	ref = REF_MIN + (REF_MID - REF_MIN) * (k - 3 * N_Q) / N_Q;     // sobe 6->12
+
+    if (++k >= N_TOTAL)
+    	k = 0;
+
+    //---------- 3) Referencia em counts do ADC ----------
+    ref_ADC = ADC_OFFSET + KC * ref;
+
+    //---------- 4) PID ----------
+    ek = ref_ADC - (float)adc_value;
+
+    uPk = Kp * ek;
+    uIk = uIk1 + Ki * ek;
+    if (uIk >  U_MAX) uIk =  U_MAX;        // anti-windup
+    if (uIk < -U_MAX) uIk = -U_MAX;
+    uDk = Kd * (ek - ek1);
+
+    uPIDk = uPk + uIk + uDk;
+
+    uIk1 = uIk;
+    ek1 = ek;
+
+    //---------- 5) Duty (PID + feedforward opcional) ----------
+    duty = uPIDk;
+
+    if (USE_FF) // se quiser usar o feedforward mudar pra 1
+    	duty += (ref / VIN_NOM) * PWM_ARR;
+
+    if (duty < DUTY_MIN)
+    	duty = DUTY_MIN;
+    if (duty > DUTY_MAX)
+    	duty = DUTY_MAX;
+
+    if (DRIVER_INVERTE)
+    	pwm_buck = (uint16_t)(PWM_ARR - duty);
+    else
+    	pwm_buck = (uint16_t)duty;
+
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, pwm_buck);
+
+    //---------- 6) CH2: PWM proporcional a referencia (12 V = 50%) ----------
+    pwm_ref = (uint16_t)((ref / REF_FS) * PWM_ARR);
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, pwm_ref);
 }
 
 
